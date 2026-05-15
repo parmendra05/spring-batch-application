@@ -1,0 +1,9 @@
+id,first_name,last_name,email,age
+1,Alice,Smith,alice@example.com,20
+2,Bob,Jones,bob@example.com,17
+3,Carol,White,carol@example.com,22
+4,David,Brown,david@example.com,15
+5,Eva,Davis,eva@example.com,19
+6,Frank,Miller,frank@example.com,25
+7,Grace,Wilson,grace@example.com,16
+8,Henry,Moore,henry@example.com,21
