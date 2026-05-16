@@ -4,6 +4,6 @@ CREATE TABLE IF NOT EXISTS students (
     first_name  VARCHAR(50),
     last_name   VARCHAR(50),
     email       VARCHAR(100),
-    age         INT,
-    grade       VARCHAR(5)   -- Added by ItemProcessor based on age
+    marks       INT,
+    grade       VARCHAR(5)   -- Added by ItemProcessor based on marks
 );

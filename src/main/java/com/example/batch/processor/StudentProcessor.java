@@ -20,18 +20,21 @@ public class StudentProcessor implements ItemProcessor<Student, Student> {
     @Override
     public Student process(Student student) {
 
-        // Business logic: assign grade based on age
-        String grade = switch (student.getAge() / 5) {
-            case 3  -> "A";   // age 15-19
-            case 4  -> "B";   // age 20-24
-            default -> "C";   // age 25+
-        };
+        // Grade logic based on marks
+        String grade;
+        if (student.getMarks() > 80) {
+            grade = "A";          // marks > 80
+        } else if (student.getMarks() >= 60) {
+            grade = "B";          // marks 60–80
+        } else {
+            grade = "C";          // marks < 60
+        }
 
         student.setGrade(grade);
-        student.setFirstName(student.getFirstName().toUpperCase());   // normalize name
+        student.setFirstName(student.getFirstName().toUpperCase());
         student.setLastName(student.getLastName().toUpperCase());
 
         log.info("Processed: {}", student);
-        return student; // returning null here would skip this record
+        return student;
     }
 }

@@ -7,17 +7,17 @@ public class Student {
     private String firstName;
     private String lastName;
     private String email;
-    private int age;
+    private int marks;
     private String grade; // Set by ItemProcessor, not in CSV
 
     public Student() {}
 
-    public Student(int id, String firstName, String lastName, String email, int age, String grade) {
+    public Student(int id, String firstName, String lastName, String email, int marks, String grade) {
         this.id = id;
         this.firstName = firstName;
         this.lastName = lastName;
         this.email = email;
-        this.age = age;
+        this.marks = marks;
         this.grade = grade;
     }
 
@@ -33,8 +33,8 @@ public class Student {
     public String getEmail() { return email; }
     public void setEmail(String email) { this.email = email; }
 
-    public int getAge() { return age; }
-    public void setAge(int age) { this.age = age; }
+    public int getMarks() { return marks; }
+    public void setMarks(int marks) { this.marks = marks; }
 
     public String getGrade() { return grade; }
     public void setGrade(String grade) { this.grade = grade; }
@@ -42,6 +42,6 @@ public class Student {
     @Override
     public String toString() {
         return "Student{id=" + id + ", name=" + firstName + " " + lastName +
-               ", age=" + age + ", grade=" + grade + "}";
+               ", marks=" + marks + ", grade=" + grade + "}";
     }
 }

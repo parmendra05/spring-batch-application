@@ -44,7 +44,7 @@ public class BatchConfig {
                 .name("studentItemReader")
                 .resource(new ClassPathResource("students.csv"))
                 .delimited()
-                .names("id", "firstName", "lastName", "email", "age")  // CSV column headers
+                .names("id", "firstName", "lastName", "email", "marks")  // CSV column headers
                 .linesToSkip(1)                                          // skip header row
                 .targetType(Student.class)
                 .build();
@@ -66,8 +66,8 @@ public class BatchConfig {
     public JdbcBatchItemWriter<Student> writer(DataSource dataSource) {
         return new JdbcBatchItemWriterBuilder<Student>()
                 .dataSource(dataSource)
-                .sql("INSERT INTO students (id, first_name, last_name, email, age, grade) " +
-                     "VALUES (:id, :firstName, :lastName, :email, :age, :grade)")
+                .sql("INSERT INTO students (id, first_name, last_name, email, marks, grade) " +
+                     "VALUES (:id, :firstName, :lastName, :email, :marks, :grade)")
                 .beanMapped()   // maps Student getters to :namedParams above
                 .build();
     }

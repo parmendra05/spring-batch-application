@@ -87,7 +87,7 @@ The worker at the start of the assembly line who picks up one raw item at a time
 new FlatFileItemReaderBuilder<Student>()
     .resource(new ClassPathResource("students.csv"))
     .delimited()
-    .names("id", "firstName", "lastName", "email", "age")
+    .names("id", "firstName", "lastName", "email", "marks")
     .linesToSkip(1)   // skip the header row
     .targetType(Student.class)
     .build();
@@ -120,19 +120,21 @@ If the item is defective, they throw it away (return null = skip).
 **In this project (`StudentProcessor.java`):**
 ```java
 public Student process(Student student) {
-    // Assign grade based on age
-    String grade = switch (student.getAge() / 5) {
-        case 3  -> "A";   // age 15–19
-        case 4  -> "B";   // age 20–24
-        default -> "C";   // age 25+
-    };
+    String grade;
+    if (student.getMarks() > 80) {
+        grade = "A";          // marks > 80
+    } else if (student.getMarks() >= 60) {
+        grade = "B";          // marks 60–80
+    } else {
+        grade = "C";          // marks < 60
+    }
     student.setGrade(grade);
     student.setFirstName(student.getFirstName().toUpperCase());
     student.setLastName(student.getLastName().toUpperCase());
     return student;
 }
 ```
-Adds a `grade` field and uppercases the student's name before saving to DB.
+Adds a `grade` field based on marks and uppercases the student's name before saving to DB.
 
 ---
 
@@ -157,8 +159,8 @@ The worker at the end of the assembly line who takes a box of finished items and
 ```java
 new JdbcBatchItemWriterBuilder<Student>()
     .dataSource(dataSource)
-    .sql("INSERT INTO students (id, first_name, last_name, email, age, grade) " +
-         "VALUES (:id, :firstName, :lastName, :email, :age, :grade)")
+    .sql("INSERT INTO students (id, first_name, last_name, email, marks, grade) " +
+         "VALUES (:id, :firstName, :lastName, :email, :marks, :grade)")
     .beanMapped()   // maps Student getters → SQL named parameters
     .build();
 ```
@@ -293,26 +295,31 @@ spring-batch-application/
 ## Input CSV (`students.csv`)
 
 ```
-id,first_name,last_name,email,age
-1,Alice,Smith,alice@example.com,20
-2,Bob,Jones,bob@example.com,17
-...
+id,first_name,last_name,email,marks
+1,Alice,Smith,alice@example.com,92
+2,Bob,Jones,bob@example.com,55
+3,Carol,White,carol@example.com,73
+4,David,Brown,david@example.com,48
+5,Eva,Davis,eva@example.com,85
+6,Frank,Miller,frank@example.com,61
+7,Grace,Wilson,grace@example.com,39
+8,Henry,Moore,henry@example.com,78
 ```
 
 ---
 
 ## What the Processor Does
 
-| Field       | Before (CSV)  | After (DB)    |
-|-------------|---------------|---------------|
-| `firstName` | `Alice`       | `ALICE`       |
-| `lastName`  | `Smith`       | `SMITH`       |
-| `grade`     | _(not in CSV)_| `B` (age 20)  |
+| Field       | Before (CSV)   | After (DB)       |
+|-------------|----------------|------------------|
+| `firstName` | `Alice`        | `ALICE`          |
+| `lastName`  | `Smith`        | `SMITH`          |
+| `grade`     | _(not in CSV)_ | `A` (marks 92)   |
 
 Grade logic:
-- Age 15–19 → `A`
-- Age 20–24 → `B`
-- Age 25+   → `C`
+- marks > 80  → `A`
+- marks 60–80 → `B`
+- marks < 60  → `C`
 
 ---
 
@@ -328,8 +335,8 @@ mvn spring-boot:run
 You will see logs like:
 ```
 Executing step: [importStudentStep]
-Processed: Student{id=1, name=ALICE SMITH, age=20, grade=B}
-Processed: Student{id=2, name=BOB JONES, age=17, grade=A}
+Processed: Student{id=1, name=ALICE SMITH, marks=92, grade=A}
+Processed: Student{id=2, name=BOB JONES, marks=55, grade=C}
 ...
 Job: [importStudentJob] completed with status: [COMPLETED]
 ```
@@ -363,7 +370,7 @@ SELECT * FROM BATCH_STEP_EXECUTION;
 
 | Experiment | How |
 |---|---|
-| Skip records | Return `null` in `StudentProcessor` for students with age < 18 |
+| Skip records | Return `null` in `StudentProcessor` for students with marks < 60 |
 | Change chunk size | Change `chunk(3, ...)` to `chunk(1, ...)` or `chunk(8, ...)` and observe commit count |
 | Add a second Step | Add `.next(anotherStep)` in `importStudentJob` |
 | Read from DB instead | Replace `FlatFileItemReader` with `JdbcCursorItemReader` |
