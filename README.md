@@ -15,12 +15,14 @@ Think of it like an **assembly line in a factory**:
 - Another worker **shapes** it (Processor)
 - Another worker **packages** it (Writer)
 - A **supervisor** manages the whole line (Job + Step)
+- A **manager** gives the order to start (JobLauncher)
 
 ---
 
-## The 7 Core Concepts of Spring Batch
+## Core Concepts of Spring Batch
 
 These are the building blocks you must understand. Every Spring Batch application uses them.
+Spring Boot auto-configures concepts 1, 2, 8, and 9 — you never write code for them.
 
 ---
 
@@ -124,7 +126,7 @@ public Student process(Student student) {
     if (student.getMarks() > 80) {
         grade = "A";          // marks > 80
     } else if (student.getMarks() >= 60) {
-        grade = "B";          // marks 60–80
+        grade = "B";          // marks 60-80
     } else {
         grade = "C";          // marks < 60
     }
@@ -161,7 +163,7 @@ new JdbcBatchItemWriterBuilder<Student>()
     .dataSource(dataSource)
     .sql("INSERT INTO students (id, first_name, last_name, email, marks, grade) " +
          "VALUES (:id, :firstName, :lastName, :email, :marks, :grade)")
-    .beanMapped()   // maps Student getters → SQL named parameters
+    .beanMapped()   // maps Student getters to SQL named parameters
     .build();
 ```
 Inserts all students in a chunk into the H2 `students` table in one batch SQL call.
@@ -181,11 +183,11 @@ Step = Reader + Processor + Writer + chunk size + transaction
 
 **Chunk-oriented processing (the most important concept):**
 ```
-Read(1) → Process(1) → buffer
-Read(2) → Process(2) → buffer
-Read(3) → Process(3) → buffer  ← chunk size reached!
-                              → Write([1,2,3]) → COMMIT
-Read(4) → Process(4) → buffer
+Read(1) -> Process(1) -> buffer
+Read(2) -> Process(2) -> buffer
+Read(3) -> Process(3) -> buffer  <- chunk size reached!
+                               -> Write([1,2,3]) -> COMMIT
+Read(4) -> Process(4) -> buffer
 ...
 ```
 
@@ -223,38 +225,165 @@ The entire factory operation for one day. It may have multiple shifts (Steps) th
 ```java
 new JobBuilder("importStudentJob", jobRepository)
     .start(importStudentStep)
-    // .next(anotherStep)   ← you can chain more steps here
+    // .next(anotherStep)   <- you can chain more steps here
     .build();
 ```
 This Job has one Step. When the app starts, Spring Boot automatically launches this Job.
 
 ---
 
-## How All 7 Concepts Connect
+### 8. JobLauncher
+
+**What it is:**
+The component responsible for **actually starting a Job**. It takes a `Job` and `JobParameters`
+and triggers the execution. Think of it as the ignition key — the Job is the engine,
+but nothing moves until JobLauncher turns the key.
+
+**Interface:**
+```java
+public interface JobLauncher {
+    JobExecution run(Job job, JobParameters jobParameters) throws ...;
+}
+```
+
+**Analogy:**
+The factory manager who walks in every morning and says "start the assembly line" —
+the line (Job) is already set up, but it won't move until he gives the order.
+
+**Where it lives:**
+Auto-configured by Spring Boot as `TaskExecutorJobLauncher`. You never write it.
+Spring Boot also creates a `JobLauncherApplicationRunner` that calls it automatically
+the moment the application starts.
+
+**You can see it in the logs when you run the app:**
+```
+o.s.b.c.l.s.TaskExecutorJobLauncher : Job: [SimpleJob: [name=importStudentJob]]
+                                       launched with the following parameters: [{}]
+```
+
+**The property that controls it (`application.properties`):**
+```properties
+spring.batch.job.enabled=true   <- set to false to stop auto-launch on startup
+```
+
+**When would you use it manually?**
+When you want to trigger a job from a REST API endpoint or a scheduler:
+```java
+@Autowired JobLauncher jobLauncher;
+@Autowired Job importStudentJob;
+
+jobLauncher.run(importStudentJob, new JobParametersBuilder()
+    .addLong("run.id", System.currentTimeMillis())
+    .toJobParameters());
+```
+
+**In this project:**
+Spring Boot handles it automatically — no code needed.
+
+---
+
+### 9. JobParameters
+
+**What it is:**
+Key-value pairs passed to a Job when it is launched. They serve two purposes:
+- **Identify** a unique job run — Spring Batch won't re-run a completed job with the same parameters
+- **Pass input data** to the job at runtime (e.g., a file name, a date, a batch ID)
+
+**Analogy:**
+The work order handed to the factory manager each morning — it says which batch to process today.
+
+**Example:**
+```java
+new JobParametersBuilder()
+    .addString("fileName", "students.csv")
+    .addLong("run.id", System.currentTimeMillis())  // makes each run unique
+    .toJobParameters();
+```
+
+**In this project:**
+The job is launched with empty parameters `[{}]` — which is fine for learning.
+In production you would always pass a unique parameter (like a timestamp) so the job
+can be re-run without Spring Batch thinking it already completed.
+
+---
+
+### 10. JobExecution & StepExecution
+
+**What they are:**
+Runtime objects that hold the **live state** of a running Job or Step.
+They are created by `JobLauncher` when a job starts and updated throughout execution.
+
+| Object | What it tracks |
+|---|---|
+| `JobExecution` | Start time, end time, status (COMPLETED/FAILED), exit code |
+| `StepExecution` | Read count, write count, skip count, commit count per step |
+
+**Where they live:**
+Persisted automatically by `JobRepository` into these H2 tables:
+- `BATCH_JOB_EXECUTION` — one row per job run
+- `BATCH_STEP_EXECUTION` — one row per step per job run
+
+**You can query them in H2 console:**
+```sql
+SELECT JOB_INSTANCE_ID, STATUS, START_TIME, END_TIME FROM BATCH_JOB_EXECUTION;
+SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, COMMIT_COUNT FROM BATCH_STEP_EXECUTION;
+```
+
+---
+
+## How All Concepts Connect
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                        JOB (7)                          │
-│                   "importStudentJob"                    │
-│                                                         │
-│  ┌──────────────────────────────────────────────────┐   │
-│  │                   STEP (6)                       │   │
-│  │             "importStudentStep"                  │   │
-│  │                chunk size = 3                    │   │
-│  │                                                  │   │
-│  │  ┌──────────┐  ┌─────────────┐  ┌────────────┐  │   │
-│  │  │  READER  │→ │  PROCESSOR  │→ │   WRITER   │  │   │
-│  │  │   (3)    │  │    (4)      │  │    (5)     │  │   │
-│  │  │ CSV File │  │ Add grade + │  │ Insert to  │  │   │
-│  │  │          │  │ Uppercase   │  │ H2 DB      │  │   │
-│  │  └──────────┘  └─────────────┘  └────────────┘  │   │
-│  │                                                  │   │
-│  │  Managed by: TransactionManager (2)              │   │
-│  └──────────────────────────────────────────────────┘   │
-│                                                         │
-│  Tracked by: JobRepository (1)                          │
-└─────────────────────────────────────────────────────────┘
+App Starts
+    |
+    v
+JobLauncherApplicationRunner         (auto-configured by Spring Boot)
+    |
+    v
+JobLauncher.run(job, jobParameters)  (8) triggers the job with parameters (9)
+    |
+    v
++----------------------------------------------------------+
+|                        JOB (7)                           |
+|                   "importStudentJob"                     |
+|                                                          |
+|  +---------------------------------------------------+   |
+|  |                   STEP (6)                        |   |
+|  |             "importStudentStep"                   |   |
+|  |                chunk size = 3                     |   |
+|  |                                                   |   |
+|  |  +----------+  +-------------+  +------------+   |   |
+|  |  |  READER  |->|  PROCESSOR  |->|   WRITER   |   |   |
+|  |  |   (3)    |  |    (4)      |  |    (5)     |   |   |
+|  |  | CSV File |  | Add grade + |  | Insert to  |   |   |
+|  |  |          |  | Uppercase   |  | H2 DB      |   |   |
+|  |  +----------+  +-------------+  +------------+   |   |
+|  |                                                   |   |
+|  |  Managed by: TransactionManager (2)               |   |
+|  +---------------------------------------------------+   |
+|                                                          |
+|  Tracked by: JobRepository (1)                           |
+|  State stored in: JobExecution + StepExecution (10)      |
++----------------------------------------------------------+
 ```
+
+---
+
+## What Spring Boot Auto-Configures For You
+
+As a beginner it's important to know what you get for free:
+
+| Component | Auto-configured? | You write it? |
+|---|---|---|
+| `JobRepository` | Yes | No |
+| `PlatformTransactionManager` | Yes | No |
+| `JobLauncher` | Yes | No |
+| `JobLauncherApplicationRunner` | Yes | No |
+| `ItemReader` | No | Yes |
+| `ItemProcessor` | No | Yes |
+| `ItemWriter` | No | Yes |
+| `Step` | No | Yes |
+| `Job` | No | Yes |
 
 ---
 
@@ -262,20 +391,20 @@ This Job has one Step. When the app starts, Spring Boot automatically launches t
 
 ```
 spring-batch-application/
-├── pom.xml                                         ← Maven dependencies
+├── pom.xml                                         <- Maven dependencies
 └── src/main/
     ├── java/com/example/batch/
-    │   ├── SpringBatchApplication.java             ← App entry point (@SpringBootApplication)
+    │   ├── SpringBatchApplication.java             <- App entry point (@SpringBootApplication)
     │   ├── config/
-    │   │   └── BatchConfig.java                   ← All 7 concepts wired here
+    │   │   └── BatchConfig.java                   <- Job, Step, Reader, Writer wired here
     │   ├── model/
-    │   │   └── Student.java                       ← Data model (CSV → DB)
+    │   │   └── Student.java                       <- Data model (CSV -> DB)
     │   └── processor/
-    │       └── StudentProcessor.java              ← Business logic (ItemProcessor)
+    │       └── StudentProcessor.java              <- Business logic (ItemProcessor)
     └── resources/
-        ├── application.properties                 ← H2 + batch config
-        ├── students.csv                           ← Input data (8 students)
-        └── schema.sql                             ← Creates the students table
+        ├── application.properties                 <- H2 + batch config
+        ├── students.csv                           <- Input data (8 students)
+        └── schema.sql                             <- Creates the students table
 ```
 
 ---
@@ -317,9 +446,9 @@ id,first_name,last_name,email,marks
 | `grade`     | _(not in CSV)_ | `A` (marks 92)   |
 
 Grade logic:
-- marks > 80  → `A`
-- marks 60–80 → `B`
-- marks < 60  → `C`
+- marks > 80  -> `A`
+- marks 60-80 -> `B`
+- marks < 60  -> `C`
 
 ---
 
@@ -328,12 +457,12 @@ Grade logic:
 **Prerequisites:** Java 21+, Maven 3.x
 
 ```bash
-# Clone or open the project, then run:
 mvn spring-boot:run
 ```
 
 You will see logs like:
 ```
+o.s.b.c.l.s.TaskExecutorJobLauncher  : Job: [importStudentJob] launched with parameters: [{}]
 Executing step: [importStudentStep]
 Processed: Student{id=1, name=ALICE SMITH, marks=92, grade=A}
 Processed: Student{id=2, name=BOB JONES, marks=55, grade=C}
@@ -346,7 +475,7 @@ Job: [importStudentJob] completed with status: [COMPLETED]
 ## View Data in H2 Console
 
 1. Run the app with `mvn spring-boot:run`
-2. Open your browser → `http://localhost:8080/h2-console`
+2. Open your browser -> `http://localhost:8080/h2-console`
 3. Use these settings:
    - JDBC URL: `jdbc:h2:mem:batchdb`
    - Username: `sa`
@@ -357,11 +486,11 @@ Job: [importStudentJob] completed with status: [COMPLETED]
 -- See your processed students
 SELECT * FROM students;
 
--- See Spring Batch job history (auto-created by JobRepository)
-SELECT * FROM BATCH_JOB_EXECUTION;
+-- See job execution history (tracked by JobRepository)
+SELECT JOB_INSTANCE_ID, STATUS, START_TIME, END_TIME FROM BATCH_JOB_EXECUTION;
 
--- See step-level details (read count, write count, etc.)
-SELECT * FROM BATCH_STEP_EXECUTION;
+-- See step-level stats: read count, write count, commit count
+SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, COMMIT_COUNT FROM BATCH_STEP_EXECUTION;
 ```
 
 ---
@@ -373,6 +502,7 @@ SELECT * FROM BATCH_STEP_EXECUTION;
 | Skip records | Return `null` in `StudentProcessor` for students with marks < 60 |
 | Change chunk size | Change `chunk(3, ...)` to `chunk(1, ...)` or `chunk(8, ...)` and observe commit count |
 | Add a second Step | Add `.next(anotherStep)` in `importStudentJob` |
+| Trigger job manually | Set `spring.batch.job.enabled=false` and inject `JobLauncher` to run it yourself |
 | Read from DB instead | Replace `FlatFileItemReader` with `JdbcCursorItemReader` |
 | Write to a file | Replace `JdbcBatchItemWriter` with `FlatFileItemWriter` |
 
@@ -380,7 +510,9 @@ SELECT * FROM BATCH_STEP_EXECUTION;
 
 ## Key Takeaway
 
-> In Spring Batch: **Job → Step → (Reader → Processor → Writer)**
+> In Spring Batch: **JobLauncher -> Job -> Step -> (Reader -> Processor -> Writer)**
 >
 > The `JobRepository` remembers everything. The `TransactionManager` keeps data safe.
-> The `chunk` size controls how often data is committed to the database.
+> `JobParameters` make each run unique. The `chunk` size controls how often data is committed.
+> Spring Boot auto-configures `JobLauncher`, `JobRepository`, and `TransactionManager` —
+> so you only need to focus on writing the Reader, Processor, Writer, Step, and Job.
