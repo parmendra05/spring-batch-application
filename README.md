@@ -65,6 +65,7 @@ Used inside the `Step` definition:
 .<Student, Student>chunk(3, transactionManager)
 ```
 Every 3 records = 1 transaction. If writing record 3 fails, records 1 and 2 are also rolled back.
+If the last chunk has fewer than 3 records, it still commits — chunk size is a **maximum**, not a strict requirement.
 
 ---
 
@@ -119,24 +120,29 @@ public interface ItemProcessor<I, O> {
 The worker in the middle of the assembly line who inspects and modifies each item.
 If the item is defective, they throw it away (return null = skip).
 
-**In this project (`StudentProcessor.java`):**
+**In this project (`BatchConfig.java`):**
 ```java
-public Student process(Student student) {
-    String grade;
-    if (student.getMarks() > 80) {
-        grade = "A";          // marks > 80
-    } else if (student.getMarks() >= 60) {
-        grade = "B";          // marks 60-80
-    } else {
-        grade = "C";          // marks < 60
-    }
-    student.setGrade(grade);
-    student.setFirstName(student.getFirstName().toUpperCase());
-    student.setLastName(student.getLastName().toUpperCase());
-    return student;
+@Bean
+public ItemProcessor<Student, Student> processor() {
+    return student -> {
+        String grade;
+        if (student.getMarks() > 80) {
+            grade = "A";          // marks > 80
+        } else if (student.getMarks() >= 60) {
+            grade = "B";          // marks 60-80
+        } else {
+            grade = "C";          // marks < 60
+        }
+        student.setGrade(grade);
+        student.setFirstName(student.getFirstName().toUpperCase());
+        student.setLastName(student.getLastName().toUpperCase());
+        log.info("Processed: {}", student);
+        return student;
+    };
 }
 ```
-Adds a `grade` field based on marks and uppercases the student's name before saving to DB.
+Logic is written directly as a lambda inside the `processor()` bean — no separate class needed.
+`ItemProcessor` is a functional interface, so a lambda works perfectly.
 
 ---
 
@@ -159,14 +165,13 @@ The worker at the end of the assembly line who takes a box of finished items and
 
 **In this project (`BatchConfig.java`):**
 ```java
-new JdbcBatchItemWriterBuilder<Student>()
-    .dataSource(dataSource)
-    .sql("INSERT INTO students (id, first_name, last_name, email, marks, grade) " +
-         "VALUES (:id, :firstName, :lastName, :email, :marks, :grade)")
-    .beanMapped()   // maps Student getters to SQL named parameters
+new RepositoryItemWriterBuilder<Student>()
+    .repository(studentRepository)
+    .methodName("save")   // calls studentRepository.save(student) for each item
     .build();
 ```
-Inserts all students in a chunk into the H2 `students` table in one batch SQL call.
+Uses Spring Data JPA `StudentRepository.save()` to persist each student.
+No SQL needed — Hibernate generates it automatically from the `@Entity` mapping on `Student`.
 
 ---
 
@@ -205,6 +210,20 @@ new StepBuilder("importStudentStep", jobRepository)
     .build();
 ```
 Chunk size is `3` — so 8 students = 2 full chunks (6 records) + 1 partial chunk (2 records) = 3 commits total.
+
+For 20 records with `chunk(3)` it would be:
+```
+Chunk 1  -> Read(1,2,3)    -> Process -> Write -> COMMIT
+Chunk 2  -> Read(4,5,6)    -> Process -> Write -> COMMIT
+Chunk 3  -> Read(7,8,9)    -> Process -> Write -> COMMIT
+Chunk 4  -> Read(10,11,12) -> Process -> Write -> COMMIT
+Chunk 5  -> Read(13,14,15) -> Process -> Write -> COMMIT
+Chunk 6  -> Read(16,17,18) -> Process -> Write -> COMMIT
+Chunk 7  -> Read(19,20)    -> Reader returns null (end of file)
+          -> Process(19,20) -> Write(19,20) -> COMMIT  <- partial chunk, still commits!
+```
+Total = 7 commits. The last chunk only had 2 records but still committed.
+Chunk size is the **maximum** per transaction — a partial chunk at the end always commits.
 
 ---
 
@@ -396,15 +415,14 @@ spring-batch-application/
     ├── java/com/example/batch/
     │   ├── SpringBatchApplication.java             <- App entry point (@SpringBootApplication)
     │   ├── config/
-    │   │   └── BatchConfig.java                   <- Job, Step, Reader, Writer wired here
+    │   │   └── BatchConfig.java                   <- Job, Step, Reader, Processor (lambda), Writer
     │   ├── model/
-    │   │   └── Student.java                       <- Data model (CSV -> DB)
-    │   └── processor/
-    │       └── StudentProcessor.java              <- Business logic (ItemProcessor)
+    │   │   └── Student.java                       <- @Entity data model (CSV -> DB)
+    │   └── repository/
+    │       └── StudentRepository.java             <- JpaRepository — save() used by ItemWriter
     └── resources/
-        ├── application.properties                 <- H2 + batch config
-        ├── students.csv                           <- Input data (8 students)
-        └── schema.sql                             <- Creates the students table
+        ├── application.properties                 <- H2 + JPA + batch config
+        └── students.csv                           <- Input data (8 students)
 ```
 
 ---
@@ -495,16 +513,50 @@ SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, COMMIT_COUNT FROM BATCH_STEP_EXECUTIO
 
 ---
 
+## Why DB Column Order Does Not Match Your Entity Class
+
+You may notice that `SELECT * FROM students` shows columns in a different order
+than the fields defined in `Student.java` — for example:
+
+```
+ID | MARKS | EMAIL | FIRST_NAME | GRADE | LAST_NAME
+```
+
+instead of the expected:
+
+```
+ID | FIRST_NAME | LAST_NAME | EMAIL | MARKS | GRADE
+```
+
+This is completely normal. Here is why:
+
+- Column order in `SELECT *` is determined by how the **database physically created the table** — not by your Java class field order
+- When using `spring.jpa.hibernate.ddl-auto=create`, **Hibernate creates columns in its own internal order** (usually alphabetical in H2)
+- Your `@Entity` class field order has **no effect** on the DB column display order
+- This behaviour is the same across all databases — H2, MySQL, PostgreSQL, Oracle
+
+The fix is simple — always **explicitly name the columns** in your query:
+
+```sql
+-- Columns will always appear in exactly this order
+SELECT id, first_name, last_name, email, marks, grade FROM students;
+```
+
+> `SELECT *` column order is always the database's internal order and is never
+> guaranteed to match your Java class field order.
+
+---
+
 ## Things to Experiment With (Next Steps)
 
 | Experiment | How |
 |---|---|
-| Skip records | Return `null` in `StudentProcessor` for students with marks < 60 |
+| Skip records | Return `null` in the `processor()` lambda for students with marks < 60 |
 | Change chunk size | Change `chunk(3, ...)` to `chunk(1, ...)` or `chunk(8, ...)` and observe commit count |
 | Add a second Step | Add `.next(anotherStep)` in `importStudentJob` |
 | Trigger job manually | Set `spring.batch.job.enabled=false` and inject `JobLauncher` to run it yourself |
 | Read from DB instead | Replace `FlatFileItemReader` with `JdbcCursorItemReader` |
-| Write to a file | Replace `JdbcBatchItemWriter` with `FlatFileItemWriter` |
+| Write to a file | Replace `RepositoryItemWriter` with `FlatFileItemWriter` |
 
 ---
 
