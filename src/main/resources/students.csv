@@ -8,7 +8,7 @@ id,first_name,last_name,email,marks
 7,Ishaan,Reddy,ishaan.reddy@example.com,69
 8,Siddharth,Nair,siddharth.nair@example.com,95
 9,Yash,Mishra,yash.mishra@example.com,72
-10,Krishna,Agarwal,krishna.agarwal@example.com,68
+10,Krishna,Agarwal,krishna.agarwal@example.com,68,ERROR
 11,Ananya,Iyer,ananya.iyer@example.com,59
 12,Diya,Kapoor,diya.kapoor@example.com,76
 13,Meera,Joshi,meera.joshi@example.com,89
@@ -19,3 +19,4 @@ id,first_name,last_name,email,marks
 18,Pooja,Tiwari,pooja.tiwari@example.com,71
 19,Neha,Yadav,neha.yadav@example.com,79
 20,Simran,Malhotra,simran.malhotra@example.com,60
+21,BAD_ROW,,,NOT_A_NUMBER

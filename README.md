@@ -209,7 +209,7 @@ new StepBuilder("importStudentStep", jobRepository)
     .writer(writer)
     .build();
 ```
-Chunk size is `3` — so 8 students = 2 full chunks (6 records) + 1 partial chunk (2 records) = 3 commits total.
+Chunk size is `3` — so 20 students = 6 full chunks (18 records) + 1 partial chunk (2 records) = 7 commits total.
 
 For 20 records with `chunk(3)` it would be:
 ```
@@ -243,11 +243,11 @@ The entire factory operation for one day. It may have multiple shifts (Steps) th
 **In this project (`BatchConfig.java`):**
 ```java
 new JobBuilder("importStudentJob", jobRepository)
+    .listener(listener)
     .start(importStudentStep)
-    // .next(anotherStep)   <- you can chain more steps here
     .build();
 ```
-This Job has one Step. When the app starts, Spring Boot automatically launches this Job.
+This Job has one Step and one Listener attached to it.
 
 ---
 
@@ -271,33 +271,19 @@ the line (Job) is already set up, but it won't move until he gives the order.
 
 **Where it lives:**
 Auto-configured by Spring Boot as `TaskExecutorJobLauncher`. You never write it.
-Spring Boot also creates a `JobLauncherApplicationRunner` that calls it automatically
-the moment the application starts.
 
-**You can see it in the logs when you run the app:**
-```
-o.s.b.c.l.s.TaskExecutorJobLauncher : Job: [SimpleJob: [name=importStudentJob]]
-                                       launched with the following parameters: [{}]
-```
-
-**The property that controls it (`application.properties`):**
+**The property that controls auto-launch (`application.properties`):**
 ```properties
-spring.batch.job.enabled=true   <- set to false to stop auto-launch on startup
+spring.batch.job.enabled=false   <- disabled in this project; JobScheduler controls launching
 ```
 
-**When would you use it manually?**
-When you want to trigger a job from a REST API endpoint or a scheduler:
+**In this project:**
+`JobScheduler.java` injects `JobLauncher` and calls it on a schedule:
 ```java
-@Autowired JobLauncher jobLauncher;
-@Autowired Job importStudentJob;
-
 jobLauncher.run(importStudentJob, new JobParametersBuilder()
     .addLong("run.id", System.currentTimeMillis())
     .toJobParameters());
 ```
-
-**In this project:**
-Spring Boot handles it automatically — no code needed.
 
 ---
 
@@ -311,18 +297,16 @@ Key-value pairs passed to a Job when it is launched. They serve two purposes:
 **Analogy:**
 The work order handed to the factory manager each morning — it says which batch to process today.
 
-**Example:**
+**In this project:**
+Each scheduled run passes a unique `run.id` (current timestamp) so Spring Batch treats
+every scheduled trigger as a brand-new job instance:
 ```java
 new JobParametersBuilder()
-    .addString("fileName", "students.csv")
-    .addLong("run.id", System.currentTimeMillis())  // makes each run unique
+    .addLong("run.id", System.currentTimeMillis())
     .toJobParameters();
 ```
-
-**In this project:**
-The job is launched with empty parameters `[{}]` — which is fine for learning.
-In production you would always pass a unique parameter (like a timestamp) so the job
-can be re-run without Spring Batch thinking it already completed.
+Without this, Spring Batch would refuse to re-run a job that already COMPLETED —
+because it would see the same parameters and think "I already did this".
 
 ---
 
@@ -345,7 +329,173 @@ Persisted automatically by `JobRepository` into these H2 tables:
 **You can query them in H2 console:**
 ```sql
 SELECT JOB_INSTANCE_ID, STATUS, START_TIME, END_TIME FROM BATCH_JOB_EXECUTION;
-SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, COMMIT_COUNT FROM BATCH_STEP_EXECUTION;
+SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, SKIP_COUNT, COMMIT_COUNT FROM BATCH_STEP_EXECUTION;
+```
+
+---
+
+### 11. Scheduler
+
+**What it is:**
+A mechanism to **automatically trigger a Job on a time-based schedule** — instead of
+running it once on startup. Spring's `@Scheduled` annotation handles this.
+
+**Why you need it:**
+In real applications, batch jobs run on a schedule — every night, every hour, every 30 seconds.
+You don't want to manually restart the app each time.
+
+**How it works:**
+1. Disable Spring Boot's auto-launch: `spring.batch.job.enabled=false`
+2. Add `@EnableScheduling` on your main class
+3. Create a `@Component` with a `@Scheduled` method that calls `JobLauncher.run()`
+4. Pass a unique `run.id` parameter each time so Spring Batch treats each trigger as a new run
+
+**Analogy:**
+An alarm clock that wakes up the factory manager every 30 seconds and tells him to start the line.
+
+**In this project (`JobScheduler.java`):**
+```java
+@Scheduled(fixedRate = 30000, initialDelay = 3000)
+public void runJob() throws Exception {
+    JobParameters params = new JobParametersBuilder()
+            .addLong("run.id", System.currentTimeMillis())
+            .toJobParameters();
+    jobLauncher.run(importStudentJob, params);
+}
+```
+- `fixedRate = 30000` — runs every 30 seconds
+- `initialDelay = 3000` — waits 3 seconds after startup before the first run
+- `run.id = currentTimeMillis()` — makes each run unique so Spring Batch doesn't skip it
+
+**You will see this in the logs:**
+```
+Scheduler triggering importStudentJob with run.id=1718000000000
+>>> JOB STARTING: importStudentJob | run.id=1718000000000
+Executing step: [importStudentStep]
+...
+>>> JOB FINISHED: importStudentJob | Status=COMPLETED | SkipCount=1
+```
+
+---
+
+### 12. JobExecutionListener (Listener)
+
+**What it is:**
+Hooks that let you **run custom code before and after a Job executes**.
+Spring Batch calls these automatically — you just implement the interface.
+
+**Interface:**
+```java
+public interface JobExecutionListener {
+    void beforeJob(JobExecution jobExecution);  // called before Step 1 starts
+    void afterJob(JobExecution jobExecution);   // called after last Step finishes (even on failure)
+}
+```
+
+**Analogy:**
+A quality inspector who checks the assembly line before the shift starts (beforeJob)
+and writes a report after the shift ends (afterJob) — regardless of whether the shift went well.
+
+**Why use it:**
+- Log job start/end with parameters
+- Send a notification when a job fails
+- Clean up temporary files after a job
+- Record metrics (how many records were skipped, how long it took)
+
+**In this project (`BatchConfig.java`):**
+```java
+@Bean
+public JobExecutionListener listener() {
+    return new JobExecutionListener() {
+        @Override
+        public void beforeJob(JobExecution jobExecution) {
+            log.info(">>> JOB STARTING: {} | run.id={}",
+                    jobExecution.getJobInstance().getJobName(),
+                    jobExecution.getJobParameters().getLong("run.id"));
+        }
+
+        @Override
+        public void afterJob(JobExecution jobExecution) {
+            log.info(">>> JOB FINISHED: {} | Status={} | SkipCount={}",
+                    jobExecution.getJobInstance().getJobName(),
+                    jobExecution.getStatus(),
+                    jobExecution.getStepExecutions().iterator().next().getSkipCount());
+        }
+    };
+}
+```
+The listener is attached to the Job via `.listener(listener)` in the `JobBuilder`.
+
+**afterJob() always runs** — even if the job fails. This makes it the right place for
+cleanup or alerting logic that must happen no matter what.
+
+> There is also `StepExecutionListener` (beforeStep / afterStep) if you need hooks
+> at the Step level instead of the Job level.
+
+---
+
+### 13. Fault Tolerance
+
+**What it is:**
+The ability of a Step to **skip bad records** instead of crashing the entire job when
+an error occurs on a single item.
+
+**The problem without fault tolerance:**
+```
+Read(19) -> Process(19) -> OK
+Read(20) -> Process(20) -> OK
+Read(21) -> BAD ROW -> NumberFormatException
+            -> ENTIRE JOB FAILS — records 1-20 may be rolled back!
+```
+
+**The solution with fault tolerance:**
+```
+Read(21) -> BAD ROW -> NumberFormatException
+            -> skip this record (skipCount++)
+            -> continue with next record
+            -> Job still COMPLETES
+```
+
+**How it works:**
+- `.faultTolerant()` — enables the fault-tolerance sub-system on the Step
+- `.skip(Exception.class)` — which exception type should trigger a skip
+- `.skipLimit(2)` — maximum number of skips allowed; if exceeded, the job fails
+
+**Analogy:**
+A quality inspector on the assembly line. If one item is defective, they set it aside
+and keep the line moving. But if more than 2 items are defective in a row, they stop
+the entire line — something is seriously wrong.
+
+**In this project (`BatchConfig.java`):**
+```java
+new StepBuilder("importStudentStep", jobRepository)
+    .<Student, Student>chunk(3, transactionManager)
+    .reader(reader)
+    .processor(processor)
+    .writer(writer)
+    .faultTolerant()
+    .skip(Exception.class)
+    .skipLimit(2)
+    .build();
+```
+
+**The bad row in `students.csv`:**
+```
+21,BAD_ROW,,,NOT_A_NUMBER
+```
+Row 21 has `NOT_A_NUMBER` in the `marks` column. When the Reader tries to map this
+to an `int`, it throws a `NumberFormatException`. With fault tolerance enabled,
+this row is skipped and the job still completes with `SkipCount=1`.
+
+**You will see this in the logs:**
+```
+>>> JOB FINISHED: importStudentJob | Status=COMPLETED | SkipCount=1
+```
+
+**And in H2 console:**
+```sql
+SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, SKIP_COUNT FROM BATCH_STEP_EXECUTION;
+-- SKIP_COUNT will be 1
 ```
 
 ---
@@ -356,10 +506,17 @@ SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, COMMIT_COUNT FROM BATCH_STEP_EXECUTIO
 App Starts
     |
     v
-JobLauncherApplicationRunner         (auto-configured by Spring Boot)
+@EnableScheduling activates JobScheduler      (11 — Scheduler)
+    |
+    | every 30 seconds
+    v
+JobScheduler.runJob()
     |
     v
-JobLauncher.run(job, jobParameters)  (8) triggers the job with parameters (9)
+JobLauncher.run(job, jobParameters)           (8) triggers the job with unique run.id (9)
+    |
+    v
+JobExecutionListener.beforeJob()              (12 — Listener: logs job start)
     |
     v
 +----------------------------------------------------------+
@@ -369,7 +526,7 @@ JobLauncher.run(job, jobParameters)  (8) triggers the job with parameters (9)
 |  +---------------------------------------------------+   |
 |  |                   STEP (6)                        |   |
 |  |             "importStudentStep"                   |   |
-|  |                chunk size = 3                     |   |
+|  |           chunk size = 3, skipLimit = 2           |   |
 |  |                                                   |   |
 |  |  +----------+  +-------------+  +------------+   |   |
 |  |  |  READER  |->|  PROCESSOR  |->|   WRITER   |   |   |
@@ -377,6 +534,8 @@ JobLauncher.run(job, jobParameters)  (8) triggers the job with parameters (9)
 |  |  | CSV File |  | Add grade + |  | Insert to  |   |   |
 |  |  |          |  | Uppercase   |  | H2 DB      |   |   |
 |  |  +----------+  +-------------+  +------------+   |   |
+|  |       |                                           |   |
+|  |  BAD ROW? -> skip (13 — Fault Tolerance)          |   |
 |  |                                                   |   |
 |  |  Managed by: TransactionManager (2)               |   |
 |  +---------------------------------------------------+   |
@@ -384,25 +543,29 @@ JobLauncher.run(job, jobParameters)  (8) triggers the job with parameters (9)
 |  Tracked by: JobRepository (1)                           |
 |  State stored in: JobExecution + StepExecution (10)      |
 +----------------------------------------------------------+
+    |
+    v
+JobExecutionListener.afterJob()               (12 — Listener: logs status + skip count)
 ```
 
 ---
 
 ## What Spring Boot Auto-Configures For You
 
-As a beginner it's important to know what you get for free:
-
 | Component | Auto-configured? | You write it? |
 |---|---|---|
 | `JobRepository` | Yes | No |
 | `PlatformTransactionManager` | Yes | No |
 | `JobLauncher` | Yes | No |
-| `JobLauncherApplicationRunner` | Yes | No |
+| `JobLauncherApplicationRunner` | Yes (disabled here) | No |
 | `ItemReader` | No | Yes |
 | `ItemProcessor` | No | Yes |
 | `ItemWriter` | No | Yes |
 | `Step` | No | Yes |
 | `Job` | No | Yes |
+| `Scheduler` | No | Yes (`JobScheduler.java`) |
+| `JobExecutionListener` | No | Yes (in `BatchConfig.java`) |
+| Fault Tolerance | No | Yes (`.faultTolerant()` on Step) |
 
 ---
 
@@ -413,16 +576,18 @@ spring-batch-application/
 ├── pom.xml                                         <- Maven dependencies
 └── src/main/
     ├── java/com/example/batch/
-    │   ├── SpringBatchApplication.java             <- App entry point (@SpringBootApplication)
+    │   ├── SpringBatchApplication.java             <- @SpringBootApplication + @EnableScheduling
     │   ├── config/
-    │   │   └── BatchConfig.java                   <- Job, Step, Reader, Processor (lambda), Writer
+    │   │   ├── BatchConfig.java                   <- Job, Step, Reader, Processor, Writer,
+    │   │   │                                         Listener, Fault Tolerance
+    │   │   └── JobScheduler.java                  <- @Scheduled trigger — runs job every 30s
     │   ├── model/
     │   │   └── Student.java                       <- @Entity data model (CSV -> DB)
     │   └── repository/
     │       └── StudentRepository.java             <- JpaRepository — save() used by ItemWriter
     └── resources/
         ├── application.properties                 <- H2 + JPA + batch config
-        └── students.csv                           <- Input data (8 students)
+        └── students.csv                           <- 20 good rows + 1 bad row (row 21)
 ```
 
 ---
@@ -441,27 +606,25 @@ spring-batch-application/
 
 ## Input CSV (`students.csv`)
 
+20 valid rows + 1 intentionally bad row to demonstrate fault tolerance:
+
 ```
 id,first_name,last_name,email,marks
-1,Alice,Smith,alice@example.com,92
-2,Bob,Jones,bob@example.com,55
-3,Carol,White,carol@example.com,73
-4,David,Brown,david@example.com,48
-5,Eva,Davis,eva@example.com,85
-6,Frank,Miller,frank@example.com,61
-7,Grace,Wilson,grace@example.com,39
-8,Henry,Moore,henry@example.com,78
+1,Sweta,Sharma,sweta.sharma@example.com,85
+...
+20,Simran,Malhotra,simran.malhotra@example.com,60
+21,BAD_ROW,,,NOT_A_NUMBER    <- triggers NumberFormatException -> skipped by fault tolerance
 ```
 
 ---
 
 ## What the Processor Does
 
-| Field       | Before (CSV)   | After (DB)       |
-|-------------|----------------|------------------|
-| `firstName` | `Alice`        | `ALICE`          |
-| `lastName`  | `Smith`        | `SMITH`          |
-| `grade`     | _(not in CSV)_ | `A` (marks 92)   |
+| Field       | Before (CSV)   | After (DB)        |
+|-------------|----------------|-------------------|
+| `firstName` | `Sweta`        | `SWETA`           |
+| `lastName`  | `Sharma`       | `SHARMA`          |
+| `grade`     | _(not in CSV)_ | `A` (marks 85)    |
 
 Grade logic:
 - marks > 80  -> `A`
@@ -478,15 +641,19 @@ Grade logic:
 mvn spring-boot:run
 ```
 
-You will see logs like:
+The job does NOT run on startup. Instead, `JobScheduler` waits 3 seconds then triggers
+it every 30 seconds. You will see logs like:
+
 ```
-o.s.b.c.l.s.TaskExecutorJobLauncher  : Job: [importStudentJob] launched with parameters: [{}]
+Scheduler triggering importStudentJob with run.id=1718000000000
+>>> JOB STARTING: importStudentJob | run.id=1718000000000
 Executing step: [importStudentStep]
-Processed: Student{id=1, name=ALICE SMITH, marks=92, grade=A}
-Processed: Student{id=2, name=BOB JONES, marks=55, grade=C}
+Processed: Student{id=1, name=SWETA SHARMA, marks=85, grade=A}
 ...
-Job: [importStudentJob] completed with status: [COMPLETED]
+>>> JOB FINISHED: importStudentJob | Status=COMPLETED | SkipCount=1
 ```
+
+`SkipCount=1` confirms that row 21 (the bad row) was skipped by fault tolerance.
 
 ---
 
@@ -501,14 +668,14 @@ Job: [importStudentJob] completed with status: [COMPLETED]
 4. Click **Connect**, then run:
 
 ```sql
--- See your processed students
-SELECT * FROM students;
+-- See your processed students (20 rows — bad row 21 was skipped)
+SELECT id, first_name, last_name, email, marks, grade FROM students;
 
--- See job execution history (tracked by JobRepository)
+-- See job execution history — one row per scheduled run
 SELECT JOB_INSTANCE_ID, STATUS, START_TIME, END_TIME FROM BATCH_JOB_EXECUTION;
 
--- See step-level stats: read count, write count, commit count
-SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, COMMIT_COUNT FROM BATCH_STEP_EXECUTION;
+-- See step-level stats: read count, write count, SKIP count, commit count
+SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, SKIP_COUNT, COMMIT_COUNT FROM BATCH_STEP_EXECUTION;
 ```
 
 ---
@@ -516,34 +683,17 @@ SELECT STEP_NAME, READ_COUNT, WRITE_COUNT, COMMIT_COUNT FROM BATCH_STEP_EXECUTIO
 ## Why DB Column Order Does Not Match Your Entity Class
 
 You may notice that `SELECT * FROM students` shows columns in a different order
-than the fields defined in `Student.java` — for example:
+than the fields defined in `Student.java`. This is completely normal:
 
-```
-ID | MARKS | EMAIL | FIRST_NAME | GRADE | LAST_NAME
-```
-
-instead of the expected:
-
-```
-ID | FIRST_NAME | LAST_NAME | EMAIL | MARKS | GRADE
-```
-
-This is completely normal. Here is why:
-
-- Column order in `SELECT *` is determined by how the **database physically created the table** — not by your Java class field order
+- Column order in `SELECT *` is determined by how the **database physically created the table**
 - When using `spring.jpa.hibernate.ddl-auto=create`, **Hibernate creates columns in its own internal order** (usually alphabetical in H2)
 - Your `@Entity` class field order has **no effect** on the DB column display order
-- This behaviour is the same across all databases — H2, MySQL, PostgreSQL, Oracle
 
-The fix is simple — always **explicitly name the columns** in your query:
+Always explicitly name the columns in your query:
 
 ```sql
--- Columns will always appear in exactly this order
 SELECT id, first_name, last_name, email, marks, grade FROM students;
 ```
-
-> `SELECT *` column order is always the database's internal order and is never
-> guaranteed to match your Java class field order.
 
 ---
 
@@ -551,10 +701,11 @@ SELECT id, first_name, last_name, email, marks, grade FROM students;
 
 | Experiment | How |
 |---|---|
-| Skip records | Return `null` in the `processor()` lambda for students with marks < 60 |
-| Change chunk size | Change `chunk(3, ...)` to `chunk(1, ...)` or `chunk(8, ...)` and observe commit count |
+| Change schedule rate | Change `fixedRate = 30000` to `fixedRate = 10000` in `JobScheduler` |
+| Add a StepExecutionListener | Implement `StepExecutionListener` for `beforeStep` / `afterStep` hooks |
+| Increase skipLimit | Change `.skipLimit(2)` to `.skipLimit(5)` and add more bad rows |
+| Add retry | Add `.retry(Exception.class).retryLimit(3)` alongside `.skip()` |
 | Add a second Step | Add `.next(anotherStep)` in `importStudentJob` |
-| Trigger job manually | Set `spring.batch.job.enabled=false` and inject `JobLauncher` to run it yourself |
 | Read from DB instead | Replace `FlatFileItemReader` with `JdbcCursorItemReader` |
 | Write to a file | Replace `RepositoryItemWriter` with `FlatFileItemWriter` |
 
@@ -562,9 +713,12 @@ SELECT id, first_name, last_name, email, marks, grade FROM students;
 
 ## Key Takeaway
 
-> In Spring Batch: **JobLauncher -> Job -> Step -> (Reader -> Processor -> Writer)**
+> In Spring Batch: **Scheduler -> JobLauncher -> Job -> Step -> (Reader -> Processor -> Writer)**
 >
 > The `JobRepository` remembers everything. The `TransactionManager` keeps data safe.
 > `JobParameters` make each run unique. The `chunk` size controls how often data is committed.
+> The `Listener` hooks let you run code before/after the job.
+> `Fault Tolerance` lets bad records be skipped so the job still completes.
 > Spring Boot auto-configures `JobLauncher`, `JobRepository`, and `TransactionManager` —
-> so you only need to focus on writing the Reader, Processor, Writer, Step, and Job.
+> so you only need to focus on writing the Reader, Processor, Writer, Step, Job,
+> Scheduler, Listener, and Fault Tolerance configuration.

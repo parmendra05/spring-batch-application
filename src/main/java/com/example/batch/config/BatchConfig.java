@@ -5,6 +5,8 @@ import com.example.batch.repository.StudentRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.batch.core.Job;
+import org.springframework.batch.core.JobExecution;
+import org.springframework.batch.core.JobExecutionListener;
 import org.springframework.batch.core.Step;
 import org.springframework.batch.core.job.builder.JobBuilder;
 import org.springframework.batch.core.repository.JobRepository;
@@ -31,6 +33,8 @@ import org.springframework.transaction.PlatformTransactionManager;
  *  5. ItemWriter                 — RepositoryItemWriter saves via StudentRepository (JPA)
  *  6. Step                       — Ties Reader -> Processor -> Writer with chunk size
  *  7. Job                        — Orchestrates one or more Steps
+ *  8. JobExecutionListener       — Hooks that run before/after the Job
+ *  9. Fault Tolerance            — skip() lets the Step skip bad records instead of failing
  */
 @Configuration
 public class BatchConfig {
@@ -93,8 +97,15 @@ public class BatchConfig {
     }
 
     // -------------------------------------------------------------------------
-    // CONCEPT 6 — Step
+    // CONCEPT 6 — Step  +  CONCEPT 9 — Fault Tolerance
     // chunk(3) means: read 3 items -> process 3 items -> write 3 items -> commit
+    //
+    // faultTolerant()           — enables the fault-tolerance sub-system
+    // .skip(Exception.class)    — if ANY exception occurs on a record, skip that record
+    // .skipLimit(2)             — allow at most 2 skips total; 3rd bad record fails the job
+    //
+    // Without fault tolerance: one bad CSV row crashes the entire job.
+    // With fault tolerance:    bad rows are skipped and logged; good rows still save.
     // -------------------------------------------------------------------------
     @Bean
     public Step importStudentStep(JobRepository jobRepository,
@@ -103,19 +114,48 @@ public class BatchConfig {
                                   ItemProcessor<Student, Student> processor,
                                   RepositoryItemWriter<Student> writer) {
         return new StepBuilder("importStudentStep", jobRepository)
-                .<Student, Student>chunk(3, transactionManager)  // chunk size = 3
+                .<Student, Student>chunk(3, transactionManager)
                 .reader(reader)
                 .processor(processor)
                 .writer(writer)
+                .faultTolerant()
+                .skip(Exception.class)
+                .skipLimit(2)
                 .build();
     }
 
     // -------------------------------------------------------------------------
-    // CONCEPT 7 — Job
+    // CONCEPT 7 — Job  +  CONCEPT 8 — JobExecutionListener
+    //
+    // listener() is an anonymous class implementing JobExecutionListener.
+    // beforeJob() runs before the first Step starts.
+    // afterJob()  runs after the last Step finishes (even on failure).
     // -------------------------------------------------------------------------
     @Bean
-    public Job importStudentJob(JobRepository jobRepository, Step importStudentStep) {
+    public JobExecutionListener listener() {
+        return new JobExecutionListener() {
+            @Override
+            public void beforeJob(JobExecution jobExecution) {
+                log.info(">>> JOB STARTING: {} | run.id={}",
+                        jobExecution.getJobInstance().getJobName(),
+                        jobExecution.getJobParameters().getLong("run.id"));
+            }
+
+            @Override
+            public void afterJob(JobExecution jobExecution) {
+                log.info(">>> JOB FINISHED: {} | Status={} | SkipCount={}",
+                        jobExecution.getJobInstance().getJobName(),
+                        jobExecution.getStatus(),
+                        jobExecution.getStepExecutions().iterator().next().getSkipCount());
+            }
+        };
+    }
+
+    @Bean
+    public Job importStudentJob(JobRepository jobRepository, Step importStudentStep,
+                                JobExecutionListener listener) {
         return new JobBuilder("importStudentJob", jobRepository)
+                .listener(listener)
                 .start(importStudentStep)
                 .build();
     }
